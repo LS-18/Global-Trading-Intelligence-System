@@ -1,0 +1,33 @@
+{
+  "name": "Trading Intelligence",
+  "dockerComposeFile": [
+    "../docker-compose.yml",
+    "docker-compose.yml"
+  ],
+  "service": "dev",
+  "workspaceFolder": "/workspace",
+  "postCreateCommand": "if [ ! -f .env ]; then cp .env.example .env; fi",
+  "forwardPorts": [80, 8000, 8001],
+  "portsAttributes": {
+    "80": {
+      "label": "Frontend (React Dashboard)",
+      "onAutoForward": "openBrowser"
+    },
+    "8000": {
+      "label": "FastAPI API Gateway"
+    },
+    "8001": {
+      "label": "Agent LLM Service"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-azuretools.vscode-docker",
+        "ms-python.python",
+        "dbaeumer.vscode-eslint",
+        "charliermarsh.ruff"
+      ]
+    }
+  }
+}

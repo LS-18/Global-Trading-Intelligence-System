@@ -1,0 +1,228 @@
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  Trading Intelligence — Docker Compose stack  (Phase 3 — Security Hardened)
+#  Services: redis, timescaledb, ingestion, processing, api, agent,
+#            alerting, backtesting, frontend
+#
+#  Security changes:
+#   • Redis: password-protected via REDIS_PASSWORD env var
+#   • TimescaleDB: port NOT exposed on host (internal network only)
+#   • Redis:       port NOT exposed on host (internal network only)
+#   • Agent:       port NOT exposed on host (accessed via API proxy only)
+#   • Backtesting: internal-only unless explicitly needed
+# ──────────────────────────────────────────────────────────────────────────────
+
+x-common-env: &common-env
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD: "${REDIS_PASSWORD:-}"
+  SYMBOLS: "${SYMBOLS:-BTCUSDT,ETHUSDT,SOLUSDT}"
+
+x-db-env: &db-env
+  TIMESCALEDB_DSN: "postgresql://${POSTGRES_USER:-trader}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB:-trading}"
+
+x-jwt-env: &jwt-env
+  JWT_SECRET_KEY: "${JWT_SECRET_KEY}"
+  JWT_ACCESS_EXPIRE_MINUTES: "${JWT_ACCESS_EXPIRE_MINUTES:-15}"
+  JWT_REFRESH_EXPIRE_DAYS: "${JWT_REFRESH_EXPIRE_DAYS:-7}"
+  JWT_ISSUER: "${JWT_ISSUER:-trading-intelligence}"
+  JWT_AUDIENCE: "${JWT_AUDIENCE:-trading-intelligence-client}"
+
+services:
+
+  # ── Infrastructure ────────────────────────────────────────────────────────
+
+  redis:
+    image: redis:7.2-alpine
+    restart: unless-stopped
+    # ⚠️  Port NOT exposed to host — internal network only
+    volumes:
+      - redis_data:/data
+    command: >
+      redis-server
+      --appendonly yes
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+      --requirepass "${REDIS_PASSWORD:-}"
+      --protected-mode yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-}", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - backend
+
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    restart: unless-stopped
+    # ⚠️  Port NOT exposed to host — internal network only
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-trader}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
+      POSTGRES_DB: "${POSTGRES_DB:-trading}"
+    volumes:
+      - timescale_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-trader} -d ${POSTGRES_DB:-trading}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - backend
+
+  # ── Data Pipeline ─────────────────────────────────────────────────────────
+
+  ingestion:
+    build:
+      context: ./ingestion
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      <<: *common-env
+      WS_FEED_URL: "${WS_FEED_URL:-wss://stream.binance.com:9443/ws}"
+      REST_FEED_URL: "${REST_FEED_URL:-https://api.binance.com}"
+      REST_POLL_INTERVAL: "${REST_POLL_INTERVAL:-60}"
+      TIMESCALEDB_DSN: "postgresql://${POSTGRES_USER:-trader}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB:-trading}"
+      INDICES_POLL_INTERVAL: "${INDICES_POLL_INTERVAL:-60}"
+      COMMODITIES_POLL_INTERVAL: "${COMMODITIES_POLL_INTERVAL:-300}"
+      FLOWS_POLL_INTERVAL: "${FLOWS_POLL_INTERVAL:-3600}"
+      NEWS_POLL_INTERVAL: "${NEWS_POLL_INTERVAL:-180}"
+      ALPHA_VANTAGE_KEY: "${ALPHA_VANTAGE_KEY:-}"
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    networks:
+      - backend
+    read_only: false   # needs to write temp files for yfinance cache
+
+  processing:
+    build:
+      context: ./processing
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      <<: [*common-env, *db-env]
+      RSI_PERIOD: "${RSI_PERIOD:-14}"
+      EMA_SHORT: "${EMA_SHORT:-9}"
+      EMA_LONG: "${EMA_LONG:-21}"
+      NLP_WORKER_INTERVAL: "${NLP_WORKER_INTERVAL:-30}"
+      IMPACT_SCORE_INTERVAL: "${IMPACT_SCORE_INTERVAL:-60}"
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+      ingestion:
+        condition: service_started
+    networks:
+      - backend
+
+  # ── Application Layer ─────────────────────────────────────────────────────
+
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8000:8000"     # Only public-facing service on host (fronted by nginx in prod)
+    environment:
+      <<: [*common-env, *db-env, *jwt-env]
+      CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:5173,http://localhost:80}"
+      AGENT_SERVICE_URL: "http://agent:8001"
+      APP_ENV: "${APP_ENV:-production}"
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    networks:
+      - backend
+      - frontend
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  agent:
+    build:
+      context: ./agent
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # ⚠️  Port NOT exposed to host — accessed only via api service proxy
+    environment:
+      <<: [*common-env, *db-env]
+      LLM_PROVIDER: "${LLM_PROVIDER:-openai}"
+      LLM_MODEL: "${LLM_MODEL:-gpt-4o-mini}"
+      LLM_API_KEY: "${LLM_API_KEY}"
+      LLM_BASE_URL: "${LLM_BASE_URL:-}"
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    networks:
+      - backend   # backend only — not on frontend network
+
+  alerting:
+    build:
+      context: ./alerting
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      <<: *common-env
+      ALERT_CONFIDENCE_THRESHOLD: "${ALERT_CONFIDENCE_THRESHOLD:-0.65}"
+      ALERT_COOLDOWN_SECONDS: "${ALERT_COOLDOWN_SECONDS:-300}"
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"
+      ALERT_WEBHOOK_URL: "${ALERT_WEBHOOK_URL:-}"
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - backend
+
+  backtesting:
+    build:
+      context: ./backtesting
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # ⚠️  Port NOT exposed to host — internal service only
+    environment:
+      <<: *db-env
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    networks:
+      - backend
+      - frontend
+
+  # ── Frontend ──────────────────────────────────────────────────────────────
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - frontend
+
+volumes:
+  redis_data:
+  timescale_data:
+
+networks:
+  backend:
+    driver: bridge
+    internal: false     # services need outbound internet (binance, groq, etc.)
+  frontend:
+    driver: bridge
